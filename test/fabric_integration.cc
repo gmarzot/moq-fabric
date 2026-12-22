@@ -3799,3 +3799,25 @@ TEST_CASE("Restarting one peer while the best path to a subscriber moves keeps t
     (void)hub.engine().SetPeerMetric("127.0.0.1", sub.port(), 1);
     CHECK(SendUntilReceived(pub, sub, hash, 1000, "after-moves"));
 }
+
+TEST_CASE("Announces arrive from a peer whose first dial failed")
+{
+    const TestIdentity identity;
+    const TestIdentity hub_identity;
+
+    Relay b("edge-b", NodeType::kEdge, {}, identity);
+    Relay hub("edge-hub", NodeType::kEdge, {}, hub_identity);
+
+    // The dial throws while the certificate is missing. The check thread redials the peer later.
+    const std::filesystem::path cert = hub_identity.cert();
+    const auto hidden = cert.string() + ".hidden";
+    std::filesystem::rename(cert, hidden);
+    (void)hub.Add("127.0.0.1", b.port());
+    CHECK_FALSE(hub.HasIdentifiedPeer("edge-b"));
+    std::filesystem::rename(hidden, cert);
+
+    REQUIRE(hub.WaitConnectedTo("edge-b", PeerOrigin::kDialed, kWait));
+    const auto track = MakeTrack("edge-b", "after-redial");
+    b.Publish(track, Bytes("after"));
+    CHECK(hub.WaitTrack(track, kWait));
+}
