@@ -219,14 +219,16 @@ namespace moq::fabric {
           NodeId().Value(subscribe_info.track.source_node_id),
           withdraw);
 
+        // mutex_ comes before the forwarding lock, so copy the sessions first.
+        const auto sessions = Sessions();
         std::unique_lock ib_lock(info_base_->mutex_);
 
         std::shared_ptr<PeerSession> peer_session;
-        if (auto server_it = server_peer_sessions_.find(peer_session_id); server_it != server_peer_sessions_.end()) {
-            peer_session = server_it->second;
-        } else if (auto client_it = client_peer_sessions_.find(peer_session_id);
-                   client_it != client_peer_sessions_.end()) {
-            peer_session = client_it->second;
+        for (const auto& [id, session] : sessions) {
+            if (id == peer_session_id) {
+                peer_session = session;
+                break;
+            }
         }
         // A relay learns its own subscribe again when two sessions exist toward the next hop.
         // Installing that echo as a forwarding entry makes HasSubscribers stay true after the
@@ -259,12 +261,7 @@ namespace moq::fabric {
         }
 
         if (is_updated) {
-            for (const auto& sess : client_peer_sessions_) {
-                if (peer_session_id != sess.first)
-                    sess.second->SendSubscribeInfo(subscribe_info, withdraw);
-            }
-
-            for (const auto& sess : server_peer_sessions_) {
+            for (const auto& sess : sessions) {
                 if (peer_session_id != sess.first)
                     sess.second->SendSubscribeInfo(subscribe_info, withdraw);
             }
@@ -379,10 +376,7 @@ namespace moq::fabric {
                 }
             };
 
-            for (const auto& [_, session] : client_peer_sessions_) {
-                drop_source(session);
-            }
-            for (const auto& [_, session] : server_peer_sessions_) {
+            for (const auto& [_, session] : sessions) {
                 drop_source(session);
             }
 
@@ -504,12 +498,7 @@ namespace moq::fabric {
             return;
         }
 
-        for (const auto& sess : client_peer_sessions_) {
-            if (peer_session_id != sess.first)
-                sess.second->SendAnnounceInfo(announce_info, withdraw);
-        }
-
-        for (const auto& sess : server_peer_sessions_) {
+        for (const auto& sess : Sessions()) {
             if (peer_session_id != sess.first)
                 sess.second->SendAnnounceInfo(announce_info, withdraw);
         }
@@ -1815,15 +1804,7 @@ namespace moq::fabric {
     {
         if (auto si = info_base_->GetSubscribe(track, node_info_.id)) {
             const auto seq_before = si->details.seq;
-            for (const auto& sess : client_peer_sessions_) {
-                SPDLOG_LOGGER_DEBUG(LOGGER,
-                                    "Sending subscribe withdraw fullname: {} peer_session_id: {}",
-                                    si->details.track_hash.track_fullname_hash,
-                                    sess.first);
-                sess.second->SendSubscribeInfo(*si, true);
-            }
-
-            for (const auto& sess : server_peer_sessions_) {
+            for (const auto& sess : Sessions()) {
                 SPDLOG_LOGGER_DEBUG(LOGGER,
                                     "Sending subscribe withdraw fullname: {} peer_session_id: {}",
                                     si->details.track_hash.track_fullname_hash,
@@ -1851,21 +1832,7 @@ namespace moq::fabric {
             ApplySubscribeAttributes(*si, params);
 
             const auto seq_before = si->details.seq;
-            for (const auto& sess : client_peer_sessions_) {
-                SPDLOG_LOGGER_DEBUG(LOGGER,
-                                    "Sending subscribe update fullname: {} peer_session_id: {} priority: {} "
-                                    "delivery_timeout: {} expires: {} forward: {} new_group: {}",
-                                    th.track_fullname_hash,
-                                    sess.first,
-                                    params.priority,
-                                    params.delivery_timeout_ms,
-                                    params.expires_ms,
-                                    params.forward,
-                                    params.new_group_request_id.has_value() ? *params.new_group_request_id : -1);
-                sess.second->SendSubscribeInfo(*si, false);
-            }
-
-            for (const auto& sess : server_peer_sessions_) {
+            for (const auto& sess : Sessions()) {
                 SPDLOG_LOGGER_DEBUG(LOGGER,
                                     "Sending subscribe update fullname: {} peer_session_id: {} priority: {} "
                                     "delivery_timeout: {} expires: {} forward: {} new_group: {}",
@@ -1905,15 +1872,7 @@ namespace moq::fabric {
         ApplySubscribeAttributes(si, params);
 
         const auto seq_before = si.details.seq;
-        for (const auto& sess : client_peer_sessions_) {
-            SPDLOG_LOGGER_DEBUG(LOGGER,
-                                "Sending subscribe fullname: {} peer_session_id: {}",
-                                si.details.track_hash.track_fullname_hash,
-                                sess.first);
-            sess.second->SendSubscribeInfo(si, false);
-        }
-
-        for (const auto& sess : server_peer_sessions_) {
+        for (const auto& sess : Sessions()) {
             SPDLOG_LOGGER_DEBUG(LOGGER,
                                 "Sending subscribe fullname: {} peer_session_id: {}",
                                 si.details.track_hash.track_fullname_hash,
@@ -1928,6 +1887,8 @@ namespace moq::fabric {
 
     void Engine::Announce(const TrackName& track_name, Announcement kind, Encoding encoding, bool withdraw)
     {
+        // mutex_ comes before the forwarding lock, so copy the sessions first.
+        const auto sessions = Sessions();
         std::unique_lock lock(info_base_->mutex_);
         const auto track_full_name = ToFullName(track_name);
         const bool publish_namespace = kind == Announcement::kNamespace;
@@ -1974,20 +1935,7 @@ namespace moq::fabric {
             }
         }
 
-        for (const auto& sess : client_peer_sessions_) {
-            SPDLOG_LOGGER_DEBUG(
-              LOGGER,
-              "Sending namespace hash: {} name hash: {} full_name_hash: {} to peer_session_id: {} withdraw: {}",
-              th.track_namespace_hash,
-              th.track_name_hash,
-              th.track_fullname_hash,
-              sess.first,
-              withdraw);
-
-            sess.second->SendAnnounceInfo(ai, withdraw);
-        }
-
-        for (const auto& sess : server_peer_sessions_) {
+        for (const auto& sess : sessions) {
             SPDLOG_LOGGER_DEBUG(
               LOGGER,
               "Sending namespace hash: {} name hash: {} full_name_hash: {} to peer_session_id: {} withdraw: {}",
@@ -2023,8 +1971,9 @@ namespace moq::fabric {
                             continue;
 
                         auto bp_it = info_base_->nodes_best_.find(sub_info.track.source_node_id);
-                        if (bp_it != info_base_->nodes_best_.end()) {
-                            const auto& peer_session = bp_it->second.lock();
+                        const auto peer_session =
+                          bp_it != info_base_->nodes_best_.end() ? bp_it->second.lock() : nullptr;
+                        if (peer_session) {
                             SPDLOG_LOGGER_DEBUG(LOGGER,
                                                 "Best peer session for subscribe fullname: {} source_node: {} is "
                                                 "via peer_session_id: {}",
@@ -2164,6 +2113,7 @@ namespace moq::fabric {
         // An accept after the clear stays in the map until member teardown. Shutdown below stops
         // the server loop first, so its destructor does not wait on the packet thread.
         sessions.clear();
+        StopDeferred();
 
         if (server_endpoint_ != nullptr) {
             server_endpoint_->Shutdown();
@@ -2469,19 +2419,26 @@ namespace moq::fabric {
         }
     }
 
-    inline std::shared_ptr<PeerSession> Engine::GetPeerSession(const PeerSessionId peer_session_id)
+    std::shared_ptr<PeerSession> Engine::GetPeerSession(const PeerSessionId peer_session_id)
     {
-        auto s_peer_it = server_peer_sessions_.find(peer_session_id);
-        if (s_peer_it != server_peer_sessions_.end()) {
-            return s_peer_it->second;
+        if (auto session = FindPeerSession(peer_session_id)) {
+            return session;
         }
-
-        auto c_peer_it = client_peer_sessions_.find(peer_session_id);
-        if (c_peer_it != client_peer_sessions_.end()) {
-            return c_peer_it->second;
-        }
-
         throw std::invalid_argument("Peer session id does not exist");
+    }
+
+    Engine::SessionList Engine::Sessions()
+    {
+        std::lock_guard lock(mutex_);
+        SessionList sessions;
+        sessions.reserve(client_peer_sessions_.size() + server_peer_sessions_.size());
+        for (const auto& entry : client_peer_sessions_) {
+            sessions.push_back(entry);
+        }
+        for (const auto& entry : server_peer_sessions_) {
+            sessions.push_back(entry);
+        }
+        return sessions;
     }
 
     std::shared_ptr<PeerSession> Engine::FindPeerSession(const PeerSessionId peer_session_id)
@@ -2701,6 +2658,7 @@ namespace moq::fabric {
         auto start = std::chrono::system_clock::now();
 
         while (not stop_) {
+            StopDeferred();
             info_base_->ExpireSubscribeSequences(std::chrono::steady_clock::now());
             SaveSubscribeSequences();
             ExpireChannelSns(std::chrono::steady_clock::now());
@@ -2722,6 +2680,11 @@ namespace moq::fabric {
                 }
 
                 for (const auto& sess : reconnect) {
+                    const auto dial = LockDial(sess);
+                    // A restart can dial the session while this thread waits for it.
+                    if (!dial.owns_lock() || sess->Status() != PeerSession::StatusValue::kDisconnected) {
+                        continue;
+                    }
                     SPDLOG_LOGGER_INFO(
                       LOGGER, "Peer {} is down, dialing", PeerAddressText(sess->peer_host_, sess->peer_port_));
                     DialAgain(sess);
@@ -2834,7 +2797,7 @@ namespace moq::fabric {
          * not already seen it, to avoid withdrawing the peer's info twice.
          */
         if (peer_sess->Status() != PeerSession::StatusValue::kDisconnected) {
-            SessionChanged(session_id, PeerSession::StatusValue::kDisconnected, peer_sess->remote_node_info_);
+            peer_sess->ReportDown(session_id);
         }
 
         DialAfterInboundLoss(host);
@@ -2885,6 +2848,8 @@ namespace moq::fabric {
             std::vector<PeerSession::PendingData> pending;
         };
         std::vector<IngressReplay> replays;
+        // mutex_ comes before the forwarding lock, so copy the sessions first.
+        const auto sessions = Sessions();
         {
             std::lock_guard lock(info_base_->mutex_);
             const auto best_weak = info_base_->GetBestPeerSession(node_id);
@@ -2917,13 +2882,12 @@ namespace moq::fabric {
                     continue;
                 }
 
-                std::shared_ptr<PeerSession> ingress;
-                try {
-                    ingress = GetPeerSession(key.first);
-                } catch (const std::invalid_argument&) {
+                const auto ingress = std::find_if(
+                  sessions.begin(), sessions.end(), [&](const auto& entry) { return entry.first == key.first; });
+                if (ingress == sessions.end()) {
                     continue;
                 }
-                auto pending = ingress->TakePending(key.second);
+                auto pending = ingress->second->TakePending(key.second);
                 if (pending.empty()) {
                     continue;
                 }
@@ -3450,18 +3414,17 @@ namespace moq::fabric {
     void Engine::RetireSession(const std::shared_ptr<PeerSession>& session, PeerSessionId map_key, bool erase)
     {
         const auto status = session->Status();
-        const auto remote = session->remote_node_info_;
         const bool inbound = session->Inbound();
 
         session->Disconnect();
         session->MarkDisconnected();
 
         if (status != PeerSession::StatusValue::kDisconnected && map_key != 0) {
-            SessionChanged(map_key, PeerSession::StatusValue::kDisconnected, remote);
+            session->ReportDown(map_key);
         } else if (map_key != 0) {
-            // The transport already reported the close. That report can run after the QUIC
-            // connection is cleared, so its session id is 0 and it cannot retarget subscribers.
-            // Purge the real id here, then point the remaining nodes at the path that is left.
+            // The transport already reported the close. That report can run after the session
+            // left the maps, so it cannot find the session to retarget subscribers. Purge the
+            // map key here, then point the remaining nodes at the path that is left.
             std::set<NodeIdValueType> was_best;
             {
                 std::lock_guard lock(info_base_->mutex_);
@@ -3514,6 +3477,45 @@ namespace moq::fabric {
             // The check thread can dial again before the erase.
             session->Disconnect();
         }
+    }
+
+    void Engine::StopLater(std::shared_ptr<QuicConnection> connection)
+    {
+        std::lock_guard lock(stop_later_mutex_);
+        stop_later_.push_back(std::move(connection));
+    }
+
+    void Engine::StopDeferred()
+    {
+        std::vector<std::shared_ptr<QuicConnection>> stopping;
+        {
+            std::lock_guard lock(stop_later_mutex_);
+            stopping.swap(stop_later_);
+        }
+        for (const auto& connection : stopping) {
+            connection->StopEndpoint();
+        }
+    }
+
+    PeerSessionId Engine::MapKey(const std::shared_ptr<PeerSession>& session)
+    {
+        std::lock_guard lock(mutex_);
+        auto& table = session->Inbound() ? server_peer_sessions_ : client_peer_sessions_;
+        for (const auto& [key, entry] : table) {
+            if (entry == session) {
+                return key;
+            }
+        }
+        return 0;
+    }
+
+    std::unique_lock<std::mutex> Engine::LockDial(const std::shared_ptr<PeerSession>& session)
+    {
+        // The holder can be closing the session's connection, which waits on that connection's loop.
+        if (session->OnLoopThread()) {
+            return std::unique_lock(session->DialMutex(), std::try_to_lock);
+        }
+        return std::unique_lock(session->DialMutex());
     }
 
     void Engine::ReconnectDialed(const std::shared_ptr<PeerSession>& session, PeerSessionId map_key)
@@ -3754,8 +3756,21 @@ namespace moq::fabric {
             return result;
         }
 
+        bool busy{ false };
         for (const auto& peer : targets) {
-            RetireSession(peer.session, peer.key, true);
+            const auto dial = LockDial(peer.session);
+            if (!dial.owns_lock()) {
+                busy = true;
+                continue;
+            }
+            if (const auto key = MapKey(peer.session); key != 0) {
+                RetireSession(peer.session, key, true);
+            }
+        }
+        if (busy) {
+            result.message = "peer " + text + " is being restarted or removed by another call";
+            SPDLOG_LOGGER_WARN(LOGGER, "{}", result.message);
+            return result;
         }
         EraseRedial(address, port);
 
@@ -3791,6 +3806,17 @@ namespace moq::fabric {
         };
 
         for (const auto& peer : targets) {
+            const auto dial = LockDial(peer.session);
+            if (!dial.owns_lock()) {
+                append("Peer " + text + " is being restarted or removed by another call");
+                continue;
+            }
+            const auto key = MapKey(peer.session);
+            if (key == 0) {
+                append("Peer " + text + " was removed by another call");
+                continue;
+            }
+
             const bool connected = peer.session->Status() == PeerSession::StatusValue::kConnected;
             if (!connected) {
                 append("Peer " + text + " is not connected");
@@ -3798,11 +3824,11 @@ namespace moq::fabric {
 
             if (peer.inbound) {
                 const auto remote_host = peer.session->peer_host_;
-                RetireSession(peer.session, peer.key, true);
+                RetireSession(peer.session, key, true);
                 append("Disconnected peer " + text + " because it was accepted as inbound");
                 DialAfterInboundLoss(remote_host);
             } else {
-                ReconnectDialed(peer.session, peer.key);
+                ReconnectDialed(peer.session, key);
                 append("Restarted peer " + text);
             }
         }

@@ -62,6 +62,12 @@ namespace moq::fabric {
         /// Close the QUIC connection. Outbound sessions also stop their packet loop.
         void Disconnect();
 
+        /// True on the packet thread of this session's connection.
+        bool OnLoopThread() const;
+
+        /// Held by the engine while it retires or dials this session, so those do not overlap.
+        std::mutex& DialMutex() { return dial_mutex_; }
+
         /// Inbound only. The connection was accepted by the server endpoint.
         void SetConnection(std::shared_ptr<QuicConnection> connection);
 
@@ -104,6 +110,13 @@ namespace moq::fabric {
 
         /// The QUIC connection is gone. Further callbacks from it are ignored.
         void MarkDisconnected();
+
+        /// Id of the current connection, or of the last one after it is released. Zero before the first.
+        PeerSessionId LastSessionId() const { return last_session_id_.load(); }
+
+        /// Tell the engine this connection went down, once per connection. When its up report is still
+        /// running on another thread, that thread sends this one after it.
+        void ReportDown(PeerSessionId session_id);
 
         /// Record connect time the first time this attempt becomes connected.
         void NoteConnected();
@@ -199,9 +212,17 @@ namespace moq::fabric {
 
       private:
         std::shared_ptr<QuicConnection> Connection() const;
+        /// Close a connection this session no longer uses, and stop its loop if it is a dial.
+        void Release(std::shared_ptr<QuicConnection> connection);
         /// The connection until the transport closes, else null.
         std::shared_ptr<QuicConnection> UsableConnection() const;
         bool IsUsable() const { return UsableConnection() != nullptr; }
+        /// Move a connecting session to connected. False when it was already connected or is down.
+        bool BecomeConnected();
+        /// Tell the engine this connection is up, unless it already went down.
+        void ReportUp();
+        /// Use a new connection. Its up and down are reported afresh.
+        void AdoptConnection(std::shared_ptr<QuicConnection> connection);
 
         void SendConnect();
         void SendConnectOk() const;
@@ -256,6 +277,22 @@ namespace moq::fabric {
         /// packet thread reads them. Held only to copy or assign.
         mutable std::mutex connection_mutex_;
         std::shared_ptr<QuicConnection> connection_;
+        std::atomic<PeerSessionId> last_session_id_{ 0 };
+
+        enum class Reported
+        {
+            kNone,
+            kUp,
+            kDown
+        };
+        /// Guards the report state below. Never held while the engine or the delegate runs.
+        std::mutex report_mutex_;
+        Reported reported_{ Reported::kNone };
+        bool up_reporting_{ false };
+        bool down_after_up_{ false };
+        PeerSessionId down_after_up_id_{ 0 };
+
+        std::mutex dial_mutex_;
     };
 
 } // namespace moq::fabric

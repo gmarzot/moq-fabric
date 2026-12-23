@@ -34,7 +34,9 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -48,6 +50,9 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -386,6 +391,20 @@ namespace {
         /// Calls Peers() from inside OnPeerUp and OnPeerStreamClosed.
         void SnapshotFromCallback() { app_.snapshot_on_up = true; }
 
+        /// Makes an admin call from inside the next OnPeerUp.
+        void AdminFromNextPeerUp(std::function<PeerAdminResult(PeerManager&)> call)
+        {
+            std::lock_guard lock(app_.mu);
+            app_.admin_on_up = std::move(call);
+        }
+
+        /// Result of the admin call made from OnPeerUp.
+        std::optional<PeerAdminResult> AdminFromCallback()
+        {
+            std::lock_guard lock(app_.mu);
+            return app_.admin_on_up_result;
+        }
+
         int CallbackSnapshots()
         {
             std::lock_guard lock(app_.mu);
@@ -396,6 +415,20 @@ namespace {
         {
             std::unique_lock lock(app_.mu);
             return app_.cv.wait_for(lock, timeout, [&] { return app_.stream_closed_snapshots > 0; });
+        }
+
+        /// OnPeerDown calls that reported session id 0.
+        int PeerDownsWithoutId()
+        {
+            std::lock_guard lock(app_.mu);
+            return app_.peers_down_without_id;
+        }
+
+        /// Session ids reported by OnPeerUp and not yet by OnPeerDown.
+        std::set<std::uint64_t> SessionsUp()
+        {
+            std::lock_guard lock(app_.mu);
+            return app_.sessions_up;
         }
 
         bool WaitPeersUp(int target, std::chrono::milliseconds timeout)
@@ -796,6 +829,8 @@ namespace {
             std::condition_variable cv;
             int peers_up{ 0 };
             int peers_down{ 0 };
+            int peers_down_without_id{ 0 };
+            std::set<std::uint64_t> sessions_up;
             std::function<void(bool)> on_subscribe_change;
             std::map<TrackId, std::vector<uint8_t>> published;
             std::map<TrackId, std::vector<uint8_t>> received;
@@ -808,6 +843,8 @@ namespace {
             std::atomic<bool> snapshot_on_up{ false };
             int callback_snapshots{ 0 };
             int stream_closed_snapshots{ 0 };
+            std::function<PeerAdminResult(PeerManager&)> admin_on_up;
+            std::optional<PeerAdminResult> admin_on_up_result;
             std::map<std::uint64_t, InboundChannel> channels;
             std::map<std::uint64_t, ChannelClose> channel_closes;
             std::function<void(std::uint64_t, const std::string&)> on_channel_data;
@@ -871,8 +908,22 @@ namespace {
                 return false;
             }
 
-            void OnPeerUp(std::uint64_t) override
+            void OnPeerUp(std::uint64_t session_id) override
             {
+                {
+                    std::lock_guard lock(mu);
+                    sessions_up.insert(session_id);
+                }
+                std::function<PeerAdminResult(PeerManager&)> admin;
+                {
+                    std::lock_guard lock(mu);
+                    admin.swap(admin_on_up);
+                }
+                if (admin && peers != nullptr) {
+                    auto result = admin(*peers);
+                    std::lock_guard lock(mu);
+                    admin_on_up_result = std::move(result);
+                }
                 if (snapshot_on_up && peers != nullptr) {
                     const auto snapshot = peers->Peers();
                     std::lock_guard lock(mu);
@@ -899,11 +950,15 @@ namespace {
                 cv.notify_all();
             }
 
-            void OnPeerDown(std::uint64_t) override
+            void OnPeerDown(std::uint64_t session_id) override
             {
                 {
                     std::lock_guard lock(mu);
                     ++peers_down;
+                    if (session_id == 0) {
+                        ++peers_down_without_id;
+                    }
+                    sessions_up.erase(session_id);
                 }
                 cv.notify_all();
             }
@@ -2452,7 +2507,9 @@ TEST_CASE("A receiver closes a node channel from its first data callback")
 
     const auto opened = dialer.OpenChannel(listener.node().LocalNodeId(), DataType::kAppData, 0, kWait);
     REQUIRE(opened.status == NodeChannelStatus::kOk);
-    CHECK(dialer.SendChannel(opened.channel_id, "hello") == NodeChannelStatus::kOk);
+    // The receiver can close on the header alone, and that close can arrive before this send.
+    const auto hello = dialer.SendChannel(opened.channel_id, "hello");
+    CHECK((hello == NodeChannelStatus::kOk || hello == NodeChannelStatus::kErrorNotFound));
 
     REQUIRE_MESSAGE(dialer.WaitChannelClosed(opened.channel_id, kWait).has_value(),
                     "the close from the first callback did not stop the sender");
@@ -2586,7 +2643,9 @@ TEST_CASE("Node channel data that misses its TTL resets the channel")
 
     // Far more than the stream flow-control window can carry in one millisecond.
     auto bulk = std::make_shared<const std::vector<uint8_t>>(8u << 20, 0x5a);
-    CHECK(dialer.node().SendToNodeChannel(opened.channel_id, bulk) == NodeChannelStatus::kOk);
+    // On a slow host the header alone can miss the TTL, which resets the channel before this send.
+    const auto sent = dialer.node().SendToNodeChannel(opened.channel_id, bulk);
+    CHECK((sent == NodeChannelStatus::kOk || sent == NodeChannelStatus::kErrorNotFound));
 
     const auto closed = dialer.WaitChannelClosed(opened.channel_id, kWait);
     REQUIRE_MESSAGE(closed.has_value(), "the sender did not reset the channel after its TTL");
@@ -3055,4 +3114,359 @@ TEST_CASE("Announces arrive from a peer whose first dial failed")
     const auto track = MakeTrack("edge-b", "after-redial");
     b.Publish(track, Bytes("after"));
     CHECK(hub.WaitTrack(track, kWait));
+}
+
+TEST_CASE("Sending on a connection while another thread stops its endpoint is safe")
+{
+    // Each round dials a port without a listener, so the endpoint and its packet thread exist
+    // but the handshake does not complete. Senders post work while the test thread stops the
+    // endpoint. Work posted after the loop exits must not hold the connection.
+    const TestIdentity identity;
+    const auto port = EphemeralPort();
+    const std::vector<uint8_t> payload = Bytes("race");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+
+    int rounds = 0;
+    int kept_alive = 0;
+    while (std::chrono::steady_clock::now() < deadline) {
+        std::shared_ptr<QuicConnection> connection;
+        try {
+            connection = QuicEndpoint::Dial(identity.cert(), identity.key(), "127.0.0.1", port, {});
+        } catch (const std::runtime_error&) {
+            // A dial can fail to bind its IPv6 socket after its IPv4 socket (#78).
+            continue;
+        }
+        REQUIRE(connection);
+        connection->Start();
+
+        std::atomic<int> ready{ 0 };
+        std::atomic<bool> stop{ false };
+        std::vector<std::thread> senders;
+        for (int i = 0; i < 3; ++i) {
+            senders.emplace_back([&] {
+                ++ready;
+                while (!stop) {
+                    connection->SendDatagram(payload);
+                    connection->Post([] {});
+                }
+            });
+        }
+        while (ready < 3) {
+            std::this_thread::yield();
+        }
+        connection->StopEndpoint();
+        stop = true;
+        for (auto& sender : senders) {
+            sender.join();
+        }
+
+        std::weak_ptr<QuicConnection> weak = connection;
+        connection.reset();
+        if (!weak.expired()) {
+            ++kept_alive;
+        }
+        ++rounds;
+    }
+    INFO("rounds: " << rounds);
+    CHECK(kept_alive == 0);
+}
+
+TEST_CASE("A close that times out does not keep the connection alive after its endpoint stops")
+{
+    // The packet thread blocks after it runs the close, so the flush wait in Close() times out.
+    // StopEndpoint runs on another thread meanwhile, so the packet loop exits before the
+    // close-flush hook runs again.
+    const TestIdentity identity;
+    auto connection = QuicEndpoint::Dial(identity.cert(), identity.key(), "127.0.0.1", EphemeralPort(), {});
+    REQUIRE(connection);
+    connection->Start();
+
+    std::atomic<bool> release_first{ false };
+    std::atomic<bool> release_second{ false };
+    auto block_until = [](std::atomic<bool>& flag) {
+        return [&flag] {
+            while (!flag) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        };
+    };
+
+    connection->Post(block_until(release_first));
+    std::thread closer([&] { connection->Close(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    connection->Post(block_until(release_second));
+    release_first = true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    std::thread stopper([&] { connection->StopEndpoint(); });
+    closer.join();
+    release_second = true;
+    stopper.join();
+
+    std::weak_ptr<QuicConnection> weak = connection;
+    connection.reset();
+    CHECK(weak.expired());
+}
+
+TEST_CASE("A dialed endpoint publishes its network thread id to the dialing thread")
+{
+    // Dial runs its setup through QuicEndpoint::Run, which calls OnNetworkThread on this thread.
+    // Run under ThreadSanitizer to see a race.
+    const TestIdentity identity;
+    const auto port = EphemeralPort();
+    auto listener =
+      QuicEndpoint::Listen(identity.cert(), identity.key(), port, [](const std::shared_ptr<QuicConnection>&) {});
+
+    for (int i = 0; i < 3; ++i) {
+        auto connection = QuicEndpoint::Dial(identity.cert(), identity.key(), "127.0.0.1", port, {});
+        REQUIRE(connection != nullptr);
+        connection->Close();
+        connection->StopEndpoint();
+    }
+    listener->Shutdown();
+}
+
+TEST_CASE("A delegate can remove a dialed peer from OnPeerUp")
+{
+    // OnPeerUp for a dialed peer runs on that dial's own packet thread.
+    const TestIdentity identity;
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+    Relay dialer("edge-b", NodeType::kEdge, {}, identity);
+    const auto port = listener.port();
+    dialer.AdminFromNextPeerUp([port](PeerManager& peers) { return peers.RemovePeer("127.0.0.1", port); });
+
+    const auto down = listener.PeersDown();
+    const auto added = dialer.Add("127.0.0.1", port);
+    REQUIRE_MESSAGE(added.ok, added.message);
+    REQUIRE_MESSAGE(dialer.WaitPeersUp(1, kWait), "OnPeerUp did not return from RemovePeer");
+
+    const auto removed = dialer.AdminFromCallback();
+    REQUIRE(removed.has_value());
+    CHECK_MESSAGE(removed->ok, removed->message);
+    CHECK(dialer.node().Peers().empty());
+    CHECK_MESSAGE(listener.WaitPeersDown(down + 1, kWait), "the listener did not see the removed peer close");
+}
+
+TEST_CASE("A delegate can restart a dialed peer from OnPeerUp")
+{
+    const TestIdentity identity;
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+    Relay dialer("edge-b", NodeType::kEdge, {}, identity);
+    const auto port = listener.port();
+    dialer.AdminFromNextPeerUp([port](PeerManager& peers) { return peers.RestartPeer("127.0.0.1", port); });
+
+    const auto added = dialer.Add("127.0.0.1", port);
+    REQUIRE_MESSAGE(added.ok, added.message);
+    REQUIRE_MESSAGE(dialer.WaitPeersUp(1, kWait), "OnPeerUp did not return from RestartPeer");
+
+    const auto restarted = dialer.AdminFromCallback();
+    REQUIRE(restarted.has_value());
+    CHECK_MESSAGE(restarted->ok, restarted->message);
+    CHECK_MESSAGE(dialer.WaitPeersUp(2, kWait), "the restarted peer did not come back up");
+
+    const auto track = MakeTrack("edge-a", "after-restart");
+    listener.Publish(track, Bytes("after"));
+    CHECK(dialer.WaitTrack(track, kWait));
+}
+
+namespace {
+
+    /// Threads in this process, or -1 where the platform does not report them.
+    int ProcessThreads()
+    {
+#if defined(__APPLE__)
+        thread_act_array_t threads = nullptr;
+        mach_msg_type_number_t count = 0;
+        if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) {
+            return -1;
+        }
+        for (mach_msg_type_number_t i = 0; i < count; ++i) {
+            mach_port_deallocate(mach_task_self(), threads[i]);
+        }
+        vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(threads), count * sizeof(thread_act_t));
+        return static_cast<int>(count);
+#else
+        std::error_code ec;
+        const std::filesystem::directory_iterator tasks("/proc/self/task", ec);
+        if (ec) {
+            return -1;
+        }
+        int count = 0;
+        for (const auto& entry : tasks) {
+            (void)entry;
+            ++count;
+        }
+        return count;
+#endif
+    }
+
+} // namespace
+
+TEST_CASE("A dialed peer that refuses every connection can be restarted while the check thread redials it")
+{
+    // The far side does not speak this ALPN, so each dial closes right away and the check thread
+    // redials the session while two application threads keep restarting it. Each reconnect has to
+    // replace and stop the previous dial, so every dial thread is gone once the relay is destroyed.
+    const TestIdentity identity;
+
+    const auto refuser_port = EphemeralPort();
+    auto refuser = QuicEndpoint::Listen(
+      identity.cert(), identity.key(), refuser_port, [](const std::shared_ptr<QuicConnection>&) {}, "moq-fabric-other");
+
+    // The first relay starts any threads that the runtime creates once per process.
+    {
+        Relay warmup("edge-warmup", NodeType::kEdge, { { "127.0.0.1", refuser_port } }, identity);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const int threads_before = ProcessThreads();
+
+    {
+        Relay dialer("edge-dialer", NodeType::kEdge, { { "127.0.0.1", refuser_port } }, identity);
+        Repeat restarter([&](int) { (void)dialer.Restart("127.0.0.1", refuser_port); }, std::chrono::milliseconds(3));
+        Repeat second_restarter([&](int) { (void)dialer.Restart("127.0.0.1", refuser_port); },
+                                std::chrono::milliseconds(3));
+        std::this_thread::sleep_for(std::chrono::milliseconds(4500));
+    }
+
+    if (threads_before >= 0) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (ProcessThreads() > threads_before && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        CHECK(ProcessThreads() <= threads_before);
+    }
+    refuser->Shutdown();
+}
+
+TEST_CASE("Announces from one peer are processed while another dialed peer restarts")
+{
+    // edge-b <--dial-- hub --dial--> edge-c. Announces from b run AnnounceInfoReceived on hub's
+    // session thread for b while the application thread rekeys hub's session to c.
+    const TestIdentity identity;
+
+    Relay b("edge-b", NodeType::kEdge, {}, identity);
+    Relay c("edge-c", NodeType::kEdge, {}, identity);
+    Relay hub("edge-hub", NodeType::kEdge, { { "127.0.0.1", b.port() }, { "127.0.0.1", c.port() } }, identity);
+    REQUIRE(hub.WaitConnectedTo("edge-b", PeerOrigin::kDialed, kWait));
+    REQUIRE(hub.WaitConnectedTo("edge-c", PeerOrigin::kDialed, kWait));
+
+    const auto track = MakeTrack("edge-b", "flapping");
+    {
+        Repeat announcer(
+          [&](int i) {
+              if (i % 2 == 0) {
+                  b.Publish(track, Bytes("flap"));
+              } else {
+                  b.node().Withdraw(track, Announcement::kTrack);
+              }
+          },
+          std::chrono::milliseconds(1));
+        Repeat restarter([&](int) { (void)hub.Restart("127.0.0.1", c.port()); }, std::chrono::milliseconds(2));
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+    }
+
+    b.Publish(track, Bytes("flap"));
+    CHECK(hub.WaitTrack(track, kWait));
+}
+
+TEST_CASE("The application subscribes and announces while a dialed peer restarts")
+{
+    // hub --dial--> edge-b and hub --dial--> edge-c. Subscribe, Unsubscribe and Announce on hub walk
+    // its session maps while restarting c rekeys hub's dialed session to it.
+    const TestIdentity identity;
+
+    Relay b("edge-b", NodeType::kEdge, {}, identity);
+    Relay c("edge-c", NodeType::kEdge, {}, identity);
+    Relay hub("edge-hub", NodeType::kEdge, { { "127.0.0.1", b.port() }, { "127.0.0.1", c.port() } }, identity);
+    REQUIRE(hub.WaitConnectedTo("edge-b", PeerOrigin::kDialed, kWait));
+    REQUIRE(hub.WaitConnectedTo("edge-c", PeerOrigin::kDialed, kWait));
+
+    const auto wanted = MakeTrack("elsewhere", "churn");
+    const auto wanted_hash = PeerManager::HashTrack(wanted);
+    const auto published = MakeTrack("edge-hub", "churn");
+    {
+        Repeat subscriber(
+          [&](int i) {
+              if (i % 2 == 0) {
+                  hub.Subscribe(wanted);
+              } else {
+                  hub.Unsubscribe(wanted_hash);
+              }
+          },
+          std::chrono::milliseconds(1));
+        Repeat announcer(
+          [&](int i) {
+              if (i % 2 == 0) {
+                  hub.Publish(published, Bytes("churn"));
+              } else {
+                  hub.node().Withdraw(published, Announcement::kTrack);
+              }
+          },
+          std::chrono::milliseconds(1));
+        Repeat restarter([&](int) { (void)hub.Restart("127.0.0.1", c.port()); }, std::chrono::milliseconds(2));
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+    }
+
+    REQUIRE(hub.WaitConnectedTo("edge-c", PeerOrigin::kDialed, kWait));
+    const auto track = MakeTrack("edge-hub", "after-churn");
+    hub.Publish(track, Bytes("after"));
+    CHECK(b.WaitTrack(track, kWait));
+    CHECK(c.WaitTrack(track, kWait));
+}
+
+TEST_CASE("OnPeerDown reports the id of each session that went down while both sides restart")
+{
+    // A delegate pairs OnPeerUp and OnPeerDown by session id. Restarting both ends at once closes
+    // the dialer's connection from the peer while the dialer replaces it.
+    const TestIdentity identity;
+
+    Relay listener("edge-listener", NodeType::kEdge, {}, identity);
+    Relay dialer("edge-dialer", NodeType::kEdge, { { "127.0.0.1", listener.port() } }, identity);
+    REQUIRE(dialer.WaitConnectedTo("edge-listener", PeerOrigin::kDialed, kWait));
+    {
+        Repeat dial_side([&](int) { (void)dialer.Restart("127.0.0.1", listener.port()); },
+                         std::chrono::milliseconds(3));
+        Repeat listen_side([&](int) { (void)listener.Restart("127.0.0.1", 0); }, std::chrono::milliseconds(5));
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+    }
+
+    CHECK(dialer.PeerDownsWithoutId() == 0);
+    CHECK(listener.PeerDownsWithoutId() == 0);
+
+    REQUIRE(dialer.WaitConnectedTo("edge-listener", PeerOrigin::kDialed, kWait));
+    REQUIRE(listener.WaitConnectedTo("edge-dialer", PeerOrigin::kAccepted, kWait));
+    const auto connected = [](Relay& relay) {
+        std::set<std::uint64_t> ids;
+        for (const auto& peer : relay.node().Peers()) {
+            if (peer.status == PeerLinkStatus::kConnected) {
+                ids.insert(peer.session_id);
+            }
+        }
+        return ids;
+    };
+    const auto settled = [&](Relay& relay) {
+        const auto deadline = std::chrono::steady_clock::now() + kWait;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (relay.SessionsUp() == connected(relay)) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return false;
+    };
+    const auto describe = [&](Relay& relay) {
+        std::ostringstream out;
+        out << "up:";
+        for (const auto id : relay.SessionsUp()) {
+            out << ' ' << id;
+        }
+        out << " connected:";
+        for (const auto id : connected(relay)) {
+            out << ' ' << id;
+        }
+        return out.str();
+    };
+    CHECK_MESSAGE(settled(dialer), "dialer delegate does not match its sessions, ", describe(dialer));
+    CHECK_MESSAGE(settled(listener), "listener delegate does not match its sessions, ", describe(listener));
 }

@@ -3,6 +3,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -98,6 +99,8 @@ namespace moq::fabric {
         void Close();
         // Join this connection's packet loop. Client dials own the loop; the server loop is shared.
         void StopEndpoint();
+        /// True on the packet thread of this connection's endpoint.
+        bool OnLoopThread() const;
         void Start();
 
       private:
@@ -157,10 +160,15 @@ namespace moq::fabric {
                                                     QuicConnection::Handlers handlers,
                                                     const std::string& alpn = kAlpn);
 
+        /// Stop the packet loop and free picoquic. Called on the loop's own thread, it returns at once and
+        /// another thread stops the loop, since a thread cannot join itself.
         void Shutdown();
         ~QuicEndpoint();
 
-        bool OnNetworkThread() const { return std::this_thread::get_id() == network_thread_id_; }
+        bool OnNetworkThread() const
+        {
+            return std::this_thread::get_id() == network_thread_id_.load(std::memory_order_acquire);
+        }
 
       private:
         friend class QuicConnection;
@@ -172,10 +180,16 @@ namespace moq::fabric {
                      AcceptFn on_accept,
                      const std::string& alpn);
 
+        /// Deleter for every endpoint. The last reference can drop on the endpoint's own packet thread,
+        /// and the destructor joins that thread.
+        static void Destroy(QuicEndpoint* endpoint);
         void StartThread();
         void Drain();
         bool Posted();
+        /// Queue fn for the packet loop. fn is dropped once Shutdown has started.
         void Post(std::function<void()> fn);
+        /// Run fn on the packet loop and wait for it. Returns without running fn when the loop stops
+        /// before fn starts.
         void Run(std::function<void()> fn);
         // fn runs on the packet thread once the loop has finished the send that follows
         // this call. A call made from after_send waits for the send after that one:
@@ -205,12 +219,21 @@ namespace moq::fabric {
         AcceptFn on_accept_;
 
         picoquic_quic_t* quic_{ nullptr };
-        picoquic_network_thread_ctx_t* thread_{ nullptr };
         picoquic_packet_loop_param_t loop_params_{};
-        std::thread::id network_thread_id_{};
-        bool active_{ false };
+        std::atomic<std::thread::id> network_thread_id_{};
 
+        std::mutex ready_mutex_;
+        std::condition_variable ready_cv_;
+        bool ready_{ false };
+
+        /// Serializes Shutdown. Not held by Post, so the loop can keep draining while Shutdown joins it.
+        std::mutex shutdown_mutex_;
+
+        /// Guards queue_, the after-send hooks, thread_ and the writes to active_. Post wakes the loop
+        /// while holding it, so Shutdown cannot free the thread context during the wake.
         std::mutex queue_mutex_;
+        picoquic_network_thread_ctx_t* thread_{ nullptr };
+        std::atomic<bool> active_{ false };
         std::vector<std::function<void()>> queue_;
         bool in_after_send_{ false };
         std::vector<std::function<void()>> after_send_;

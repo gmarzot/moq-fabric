@@ -127,7 +127,12 @@ namespace moq::fabric {
         PeerAdminResult RestartPeer(const std::string& host, std::uint16_t port);
         PeerAdminResult SetPeerMetric(const std::string& host, std::uint16_t port, std::uint64_t metric);
 
+        /// Stop a dial's packet loop from the check thread. For a disconnect that runs on that loop.
+        void StopLater(std::shared_ptr<QuicConnection> connection);
+
       private:
+        /// Stop the loops queued by StopLater.
+        void StopDeferred();
         void NewPeerConnection(const std::shared_ptr<QuicConnection>& connection);
         void PeerConnectionClosed(uint64_t session_id);
         void CheckThread(int interval_ms);
@@ -164,9 +169,20 @@ namespace moq::fabric {
          *      dialer's source port and not the port the admin call names.
          */
         std::vector<LocatedPeer> AdminTargets(const std::string& host, std::uint16_t port);
+        /// The session's key in its map, or 0 when the map no longer holds it.
+        PeerSessionId MapKey(const std::shared_ptr<PeerSession>& session);
+        /**
+         * @brief Lock the session for a retire or a dial
+         * @details On the session's own packet thread the lock is only tried. The holder can be
+         *      waiting on that thread to close the connection.
+         */
+        std::unique_lock<std::mutex> LockDial(const std::shared_ptr<PeerSession>& session);
+        /// Caller holds the session's dial lock.
         void RetireSession(const std::shared_ptr<PeerSession>& session, PeerSessionId map_key, bool erase);
+        /// Caller holds the session's dial lock.
         void ReconnectDialed(const std::shared_ptr<PeerSession>& session, PeerSessionId map_key);
         /// Dials the peer again and stores the session under its new id before the handshake starts.
+        /// Caller holds the session's dial lock.
         void DialAgain(const std::shared_ptr<PeerSession>& session);
         void DialAfterInboundLoss(const std::string& remote_host);
         void EraseRedial(const std::string& host, std::uint16_t port);
@@ -174,9 +190,15 @@ namespace moq::fabric {
 
         void PropagateNodeInfo(const NodeInfo& node_info, bool withdraw = false);
         void PropagateNodeInfo(PeerSessionId peer_session_id, const NodeInfo& node_info, bool withdraw = false);
+        /// Throws std::invalid_argument when neither map holds the id. Takes mutex_, like FindPeerSession.
         std::shared_ptr<PeerSession> GetPeerSession(PeerSessionId peer_session_id);
         /// Null when neither map holds the id. Takes mutex_. Call it without either engine lock held.
         std::shared_ptr<PeerSession> FindPeerSession(PeerSessionId peer_session_id);
+
+        using SessionList = std::vector<std::pair<PeerSessionId, std::shared_ptr<PeerSession>>>;
+        /// Copy of the dialed sessions, then the accepted ones. Takes mutex_. Call it without either
+        /// engine lock held.
+        SessionList Sessions();
 
         /**
          * @brief Point new streams for one subscriber node at the peer now selected as best
@@ -321,6 +343,10 @@ namespace moq::fabric {
         std::condition_variable channel_cv_;
         std::map<std::uint64_t, NodeChannel> channels_;
         std::map<std::pair<PeerSessionId, NodeIdValueType>, ChannelSnsUse> channel_sns_;
+
+        /// Dial loops to stop. Not guarded by mutex_: a map erase under mutex_ can run ~PeerSession, which disconnects.
+        std::mutex stop_later_mutex_;
+        std::vector<std::shared_ptr<QuicConnection>> stop_later_;
 
         std::shared_ptr<QuicEndpoint> server_endpoint_;
         std::thread check_thr_;
