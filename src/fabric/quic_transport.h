@@ -88,6 +88,8 @@ namespace moq::fabric {
         std::shared_ptr<QuicStream> OpenBidirectional(uint8_t priority);
         std::shared_ptr<QuicStream> OpenUnidirectional(uint8_t priority);
         void Send(uint64_t stream_id, std::span<const uint8_t> data, bool fin);
+        /// Send behind every message another thread has already queued on this connection.
+        void SendInOrder(uint64_t stream_id, std::span<const uint8_t> data);
         void SendDatagram(std::span<const uint8_t> data);
         void Reset(uint64_t stream_id);
         void StopSending(uint64_t stream_id);
@@ -125,6 +127,7 @@ namespace moq::fabric {
         // Runs inline on this connection's network thread. Otherwise queues the work and returns.
         // Waiting here deadlocks when two relays forward to each other from their QUIC callbacks.
         void Dispatch(std::function<void()> fn);
+        std::function<void()> StreamWrite(uint64_t stream_id, std::span<const uint8_t> data, bool fin);
 
         std::shared_ptr<QuicEndpoint> endpoint_;
         picoquic_cnx_t* cnx_{ nullptr };
@@ -185,6 +188,7 @@ namespace moq::fabric {
         static void Destroy(QuicEndpoint* endpoint);
         void StartThread();
         void Drain();
+        /// Posted work is waiting or still running.
         bool Posted();
         /// Queue fn for the packet loop. fn is dropped once Shutdown has started.
         void Post(std::function<void()> fn);
@@ -235,6 +239,8 @@ namespace moq::fabric {
         picoquic_network_thread_ctx_t* thread_{ nullptr };
         std::atomic<bool> active_{ false };
         std::vector<std::function<void()>> queue_;
+        // Work taken from queue_ is still running.
+        bool draining_{ false };
         bool in_after_send_{ false };
         std::vector<std::function<void()>> after_send_;
         std::vector<std::function<void()>> after_send_deferred_;
