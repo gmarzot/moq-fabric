@@ -136,7 +136,7 @@ namespace moq::fabric {
     {
         const auto connection = Connection();
         if (connection) {
-            metrics_.srtt_us = connection->RttUs();
+            metrics_.WLock()->srtt_us = connection->RttUs();
         }
 
         PeerSnapshot peer;
@@ -161,10 +161,11 @@ namespace moq::fabric {
             peer.contact = remote_node_info_.contact;
             peer.node_type = remote_node_info_.type;
         }
-        peer.srtt_us = metrics_.srtt_us;
+        const auto metrics = metrics_.Copy();
+        peer.srtt_us = metrics.srtt_us;
         peer.metric = session_metric_.load();
         peer.node_metric = AdvertisedMetric();
-        peer.connect_time_us = status_ == StatusValue::kConnected ? metrics_.connect_time_us : 0;
+        peer.connect_time_us = status_ == StatusValue::kConnected ? metrics.connect_time_us : 0;
         peer.active_streams = OpenLocalStreams();
         return peer;
     }
@@ -194,7 +195,7 @@ namespace moq::fabric {
 
     NodePathItem PeerSession::ForwardPathItem() const
     {
-        return { node_info_.id, metrics_.srtt_us, AdvertisedMetric() };
+        return { node_info_.id, metrics_.RLock()->srtt_us, AdvertisedMetric() };
     }
 
     void PeerSession::SetSessionMetric(std::uint64_t metric)
@@ -206,26 +207,28 @@ namespace moq::fabric {
     {
         status_ = StatusValue::kDisconnected;
         connection_closed_ = true;
-        metrics_.connect_time_us = 0;
+        metrics_.WLock()->connect_time_us = 0;
     }
 
     void PeerSession::NoteConnected()
     {
-        if (metrics_.connect_time_us != 0) {
-            return;
-        }
-
         const auto now = std::chrono::system_clock::now().time_since_epoch();
-        metrics_.connect_time_us =
-          static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now).count());
+        const auto now_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now).count());
+        auto metrics = metrics_.WLock();
+        if (metrics->connect_time_us == 0) {
+            metrics->connect_time_us = now_us;
+        }
     }
 
     void PeerSession::ClearLocalState()
     {
-        sub_sns_.clear();
-        peer_sns_.clear();
-        node_channel_sns_.clear();
-        pending_data_.clear();
+        {
+            auto sns = sns_.WLock();
+            sns->sub.clear();
+            sns->peer.clear();
+            sns->node_channel.clear();
+        }
+        pending_data_.WLock()->clear();
         rx_stream_headers_.clear();
         rx_pending_.clear();
         controL_msg_buffer_.clear();
@@ -239,13 +242,7 @@ namespace moq::fabric {
 
     void PeerSession::ForgetIngress(PeerSessionId peer_session_id)
     {
-        for (auto it = peer_sns_.begin(); it != peer_sns_.end();) {
-            if (it->first.first == peer_session_id) {
-                it = peer_sns_.erase(it);
-            } else {
-                ++it;
-            }
-        }
+        std::erase_if(sns_.WLock()->peer, [&](const auto& entry) { return entry.first.first == peer_session_id; });
     }
 
     void PeerSession::Connect()
@@ -253,7 +250,7 @@ namespace moq::fabric {
         status_ = StatusValue::kConnecting;
         remote_node_info_ = {};
         remote_node_id_.store(0, std::memory_order_release);
-        metrics_.connect_time_us = 0;
+        metrics_.WLock()->connect_time_us = 0;
 
         if (is_inbound_) {
             status_ = StatusValue::kConnected;
@@ -274,7 +271,7 @@ namespace moq::fabric {
         control_stream_open_.store(false);
         open_rx_streams_.store(0);
 
-        peer_sns_.clear();
+        sns_.WLock()->peer.clear();
         rx_stream_headers_.clear();
         rx_pending_.clear();
 
@@ -377,14 +374,14 @@ namespace moq::fabric {
         manager_.SessionChanged(session_id, StatusValue::kDisconnected, remote_node_info_);
     }
 
-    SubscribeNodeSetId PeerSession::NextSnsId()
+    SubscribeNodeSetId PeerSession::NextSnsId(SnsTables& tables)
     {
         // Zero means unset, so it is skipped when the counter wraps
-        if (last_sns_id_ >= kMaxSnsId) {
-            last_sns_id_ = 0;
+        if (tables.last_id >= kMaxSnsId) {
+            tables.last_id = 0;
         }
 
-        return ++last_sns_id_;
+        return ++tables.last_id;
     }
 
     std::pair<SubscribeNodeSetId, bool> PeerSession::AddPeerSnsSourceNode(PeerSessionId in_peer_session_id,
@@ -392,11 +389,12 @@ namespace moq::fabric {
                                                                           NodeIdValueType sub_node_id,
                                                                           uint8_t priority)
     {
-        auto [it, new_ingress] = peer_sns_.try_emplace({ in_peer_session_id, in_sns_id });
+        auto tables = sns_.WLock();
+        auto [it, new_ingress] = tables->peer.try_emplace({ in_peer_session_id, in_sns_id });
         auto& sns = it->second;
 
         if (it->second.id == 0) {
-            it->second.id = NextSnsId();
+            it->second.id = NextSnsId(*tables);
             it->second.priority = priority;
         }
 
@@ -411,8 +409,9 @@ namespace moq::fabric {
 
     std::vector<NodeIdValueType> PeerSession::SubscribeSourceNodes(TrackKey track) const
     {
-        const auto it = sub_sns_.find(track);
-        if (it == sub_sns_.end()) {
+        const auto tables = sns_.RLock();
+        const auto it = tables->sub.find(track);
+        if (it == tables->sub.end()) {
             return {};
         }
         return { it->second.nodes.begin(), it->second.nodes.end() };
@@ -421,8 +420,9 @@ namespace moq::fabric {
     std::optional<SubscribeNodeSet> PeerSession::FindPeerSns(PeerSessionId in_peer_session_id,
                                                              SubscribeNodeSetId in_sns_id) const
     {
-        const auto it = peer_sns_.find({ in_peer_session_id, in_sns_id });
-        if (it == peer_sns_.end()) {
+        const auto tables = sns_.RLock();
+        const auto it = tables->peer.find({ in_peer_session_id, in_sns_id });
+        if (it == tables->peer.end()) {
             return std::nullopt;
         }
         return it->second;
@@ -432,11 +432,12 @@ namespace moq::fabric {
                                                                             NodeIdValueType sub_node_id,
                                                                             uint8_t priority)
     {
-        auto [it, _] = sub_sns_.try_emplace(track);
+        auto tables = sns_.WLock();
+        auto [it, _] = tables->sub.try_emplace(track);
         auto& sns = it->second;
 
         if (it->second.id == 0) {
-            it->second.id = NextSnsId();
+            it->second.id = NextSnsId(*tables);
             it->second.priority = priority;
         }
 
@@ -452,11 +453,12 @@ namespace moq::fabric {
 
     SubscribeNodeSetId PeerSession::AddNodeChannelSns(NodeIdValueType node_id, uint8_t priority)
     {
-        auto [it, _] = node_channel_sns_.try_emplace(node_id);
+        auto tables = sns_.WLock();
+        auto [it, _] = tables->node_channel.try_emplace(node_id);
         auto& sns = it->second;
 
         if (sns.id == 0) {
-            sns.id = NextSnsId();
+            sns.id = NextSnsId(*tables);
             sns.priority = priority;
             sns.nodes.emplace(node_id);
         }
@@ -467,13 +469,14 @@ namespace moq::fabric {
 
     void PeerSession::RemoveNodeChannelSns(NodeIdValueType node_id)
     {
-        const auto it = node_channel_sns_.find(node_id);
-        if (it == node_channel_sns_.end()) {
+        auto tables = sns_.WLock();
+        const auto it = tables->node_channel.find(node_id);
+        if (it == tables->node_channel.end()) {
             return;
         }
 
         SendSns(it->second, true);
-        node_channel_sns_.erase(it);
+        tables->node_channel.erase(it);
     }
 
     std::optional<uint64_t> PeerSession::StreamSentOffset(const std::shared_ptr<QuicStream>& stream) const
@@ -490,8 +493,9 @@ namespace moq::fabric {
         bool node_removed{ false };
         bool sns_removed{ false };
 
-        auto it = sub_sns_.find(track);
-        if (it != sub_sns_.end()) {
+        auto tables = sns_.WLock();
+        auto it = tables->sub.find(track);
+        if (it != tables->sub.end()) {
             auto& sns = it->second;
 
             node_removed = sns.nodes.erase(sub_node_id) > 0;
@@ -501,7 +505,7 @@ namespace moq::fabric {
 
                 SendSns(sns, true);
 
-                sub_sns_.erase(it);
+                tables->sub.erase(it);
             } else if (node_removed) {
                 // The same SNS id is updated so in-flight streams stay valid and new streams
                 // follow the reduced set.
@@ -519,13 +523,14 @@ namespace moq::fabric {
         bool node_removed{ false };
         bool sns_removed{ false };
 
-        auto it = peer_sns_.find({ in_peer_session_id, in_sns_id });
-        if (it != peer_sns_.end()) {
+        auto tables = sns_.WLock();
+        auto it = tables->peer.find({ in_peer_session_id, in_sns_id });
+        if (it != tables->peer.end()) {
             auto& sns = it->second;
 
             if (sub_node_id == 0) { // Remove all
                 SendSns(sns, true);
-                peer_sns_.erase(it);
+                tables->peer.erase(it);
             }
 
             else { // Remove one
@@ -536,7 +541,7 @@ namespace moq::fabric {
 
                     SendSns(sns, true);
 
-                    peer_sns_.erase(it);
+                    tables->peer.erase(it);
                 } else if (node_removed) {
                     SendSns(sns, false);
                 }
@@ -712,7 +717,7 @@ namespace moq::fabric {
         connect.mode = PeerMode::kBoth;
         connect.node_info = LocalNodeAdvertisement();
 
-        peer_sns_.clear();
+        sns_.WLock()->peer.clear();
 
         SPDLOG_LOGGER_DEBUG(LOGGER, "Sending connect length: {}", connect.Serialize().size());
 
@@ -963,15 +968,16 @@ namespace moq::fabric {
     void PeerSession::StashPending(PendingData data)
     {
         const auto sns_id = data.header.sns_id;
-        pending_data_[sns_id].push_back(std::move(data));
+        (*pending_data_.WLock())[sns_id].push_back(std::move(data));
     }
 
     std::vector<PeerSession::PendingData> PeerSession::TakePending(SubscribeNodeSetId sns_id)
     {
         std::vector<PendingData> pending;
-        if (auto it = pending_data_.find(sns_id); it != pending_data_.end()) {
+        auto stash = pending_data_.WLock();
+        if (auto it = stash->find(sns_id); it != stash->end()) {
             pending = std::move(it->second);
-            pending_data_.erase(it);
+            stash->erase(it);
         }
         return pending;
     }
@@ -980,7 +986,7 @@ namespace moq::fabric {
     {
         const auto connection = Connection();
         const auto conn_id = GetSessionId();
-        metrics_.srtt_us = connection ? connection->RttUs() : 0;
+        metrics_.WLock()->srtt_us = connection ? connection->RttUs() : 0;
 
         if (is_inbound_) {
             SPDLOG_LOGGER_DEBUG(LOGGER, "Peer conn_id {0} is ready", conn_id);
@@ -1009,7 +1015,7 @@ namespace moq::fabric {
             return;
         }
         status_ = StatusValue::kDisconnected;
-        metrics_.connect_time_us = 0;
+        metrics_.WLock()->connect_time_us = 0;
         const auto session_id = LastSessionId();
         SPDLOG_LOGGER_DEBUG(LOGGER, "Peer conn_id {0} is disconnected", session_id);
         ReportDown(session_id);
