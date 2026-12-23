@@ -186,7 +186,7 @@ namespace moq::fabric {
         /// Deleter for every endpoint. The last reference can drop on the endpoint's own packet thread,
         /// and the destructor joins that thread.
         static void Destroy(QuicEndpoint* endpoint);
-        void StartThread();
+        void StartThread(int local_af = AF_UNSPEC);
         void Drain();
         /// Posted work is waiting or still running.
         bool Posted();
