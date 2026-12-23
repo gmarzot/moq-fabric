@@ -131,6 +131,8 @@ namespace moq::fabric {
         void StopLater(std::shared_ptr<QuicConnection> connection);
 
       private:
+        /// Joins the threads, disconnects every session and closes the listener. Safe to call twice.
+        void Stop();
         /// Stop the loops queued by StopLater.
         void StopDeferred();
         void NewPeerConnection(const std::shared_ptr<QuicConnection>& connection);
